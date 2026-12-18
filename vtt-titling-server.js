@@ -142,11 +142,27 @@ if (AUTO_SOURCE === 'osc' && typeof oscTime.onFileChange === 'function') {
 // Auto titling from AirBOX via pollABOX (autonomous timing)
 if (AUTO_SOURCE === 'airbox') {
   airboxWatcher = createAirboxWatcher();
-  airboxWatcher.onFileChange(async ({ mediaPath, elapsed }) => {
+  // Handle events one at a time so a time correction never overtakes a slow subtitle load.
+  let pending = Promise.resolve();
+  const enqueue = (fn) => {
+    pending = pending.then(fn).catch((err) => console.error('[AutoTitling] AirBOX event failed -', err.message));
+  };
+  airboxWatcher.onFileChange(({ mediaPath, elapsed }) => {
     const startAt = typeof elapsed === 'number' && Number.isFinite(elapsed) ? elapsed : 0;
-    await handleAutoTitlingForMedia(mediaPath, {
+    enqueue(() => handleAutoTitlingForMedia(mediaPath, {
       timeMode: 'autonomous',
       startAt,
+    }));
+  });
+  airboxWatcher.onTimeCorrection(({ mediaPath, elapsed, measuredAt }) => {
+    enqueue(() => {
+      // Leave manually started titling alone
+      if (!currentVttIsAuto || currentVttPath !== mapMediaPathToVtt(mediaPath)) return;
+      console.log('[AutoTitling] Time corrected from', getCurrentTime(), 'to', elapsed, 'for media', mediaPath);
+      autonomousStartAt = elapsed;
+      autonomousStartWall = measuredAt;
+      caspar.clearTitle();
+      lastShownSegmentIndex = -1;
     });
   });
 }
