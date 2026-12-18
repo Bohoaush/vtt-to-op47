@@ -34,7 +34,7 @@ Implementované funkce:
 
 Spuštění: `npm run titling` nebo `node vtt-titling-server.js`
 
-Env (volitelné): `HTTP_PORT`, `CASPAR_HOST`, `CASPAR_PORT`, `CASPAR_CHANNEL_LAYER`, `OSC_PORT`, `OSC_TIME_ADDRESS`, `OSC_FILE_ADDRESS`, `OSC_CHANNEL`, `OSC_LAYER`, `MEDIA_ROOT`, `SUBTITLE_ROOT`
+Env (volitelné): `HTTP_PORT`, `HTTP_TOKEN`, `CASPAR_HOST`, `CASPAR_PORT`, `CASPAR_CHANNEL_LAYER`, `OSC_PORT`, `OSC_TIME_ADDRESS`, `OSC_FILE_ADDRESS`, `OSC_CHANNEL`, `OSC_LAYER`, `MEDIA_ROOT`, `SUBTITLE_ROOT`
 
 `OSC_TIME_ADDRESS` umožňuje specifikovat úplnou OSC adresu ze které se má číst čas.
 Pokud není nastaveno `OSC_TIME_ADDRESS`, časová OSC adresa bude `/channel/<channel>/stage/layer/<layer>/foreground/file/time`, kde `<channel>` and `<layer>` je `OSC_CHANNEL` / `OSC_LAYER` (nebo `1` pokud nejsou proměnné nastaveny). Channel a layer odpovídá kanálu a vrstvě ve které se přehrávají videosoubory ke kterým jsou titulkové soubory určeny
@@ -57,6 +57,34 @@ Pokud je nalezen VTT soubor, dojde k:
 - Načtení VTT souboru a spuštění titulkování v režimu OSC.
 - Přepnutí na jiný VTT soubor, jakmile se cesta z OSC změní, pokud je k aktuálnímu souboru k dispozici soubor s titulky.
 - Přerušení titulkování a vyčištění posledního titulku pokud se cesta z OSC změní na soubor ke kterému není k dispozici soubor s titulky.
+
+## Titulky v reálném čase
+
+`POST /realtime` ihned zobrazí zaslaný text, bez VTT souboru. Text zůstane zobrazený, dokud není nahrazen dalším textem, vymazán, nebo nevyprší jeho čas.
+
+- **Zobrazit:** poslat JSON `{"text": "..."}`
+- **Vymazat (konec titulku):** poslat prázdný text, nebo `DELETE /realtime`
+
+```bash
+# Zobrazit text
+curl -X POST http://localhost:8080/realtime -H "Content-Type: application/json" -d '{"text":"Dobrý den, vítejte."}'
+
+# Vymazat na konci titulku
+curl -X POST http://localhost:8080/realtime -H "Content-Type: application/json" -d '{"text":""}'
+
+# S autentizací (HTTP_TOKEN=my-secret)
+curl -X POST http://localhost:8080/realtime -H "Authorization: Bearer my-secret" -H "Content-Type: application/json" -d '{"text":"Dobrý den, vítejte."}'
+```
+
+- Klient má na konci titulku poslat vymazání. Pokud ho nepošle, text se automaticky vymaže po 30 sekundách (u dlouhého textu počítáno od poslední části).
+- Text je zalomen na 2 řádky po 38 znacích. Delší text je rozdělen na části zobrazené postupně rychlostí asi 15 znaků za sekundu; poslední část zůstane do vymazání nebo vypršení času.
+- Titulkování z VTT má přednost. Když běží, text v reálném čase je ignorován, i v mezerách mezi titulky z VTT, a odpověď obsahuje `"displayed": false`. Již zobrazený text v reálném čase je při spuštění titulkování z VTT vymazán.
+- Text v reálném čase je znovu přijímán po skončení posledního titulku z VTT, po zastavení titulkování, nebo pokud se čas z OSC 2 sekundy nezměnil (přehrávání je pozastavené nebo přepnuté jinam než na soubor).
+- `/titling/stop` vymaže i text v reálném čase.
+
+## HTTP autentizace (volitelné)
+
+Nastavením `HTTP_TOKEN` bude na **všech** HTTP endpointech včetně `/titling` vyžadována hlavička `Authorization: Bearer <token>`. Bez nastavení je API otevřené. Token se přes HTTP posílá nešifrovaně, proto použijte důvěryhodnou síť nebo HTTPS proxy.
 
 ## CasparCG server
 

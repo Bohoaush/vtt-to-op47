@@ -34,7 +34,7 @@ Implemented functionality:
 
 Run: `npm run titling` or `node vtt-titling-server.js`
 
-Env (optional): `HTTP_PORT`, `CASPAR_HOST`, `CASPAR_PORT`, `CASPAR_CHANNEL_LAYER`, `OSC_PORT`, `OSC_TIME_ADDRESS`, `OSC_FILE_ADDRESS`, `OSC_CHANNEL`, `OSC_LAYER`, `MEDIA_ROOT`, `SUBTITLE_ROOT`
+Env (optional): `HTTP_PORT`, `HTTP_TOKEN`, `CASPAR_HOST`, `CASPAR_PORT`, `CASPAR_CHANNEL_LAYER`, `OSC_PORT`, `OSC_TIME_ADDRESS`, `OSC_FILE_ADDRESS`, `OSC_CHANNEL`, `OSC_LAYER`, `MEDIA_ROOT`, `SUBTITLE_ROOT`
 
 `OSC_TIME_ADDRESS` lets you specify the full OSC address to read time from.  
 If `OSC_TIME_ADDRESS` is not set, the OSC time source defaults to `/channel/<channel>/stage/layer/<layer>/foreground/file/time`, where `<channel>` and `<layer>` come from `OSC_CHANNEL` / `OSC_LAYER` (or fall back to `1` if unset).
@@ -57,6 +57,34 @@ When a matching `.vtt` file exists at the computed path, the server will:
 - Automatically load that VTT and start titling in `timeMode: "osc"` driven by OSC time.
 - Switch to a new VTT when the OSC file path changes to another media file with matching subtitles.
 - Stop titling (and clear the title) when the OSC file path changes to a media file that has no matching subtitles or no mapping under `MEDIA_ROOT`.
+
+## Realtime subtitles
+
+`POST /realtime` displays text immediately, without a VTT file. The text stays on screen until it is replaced by the next text, cleared, or timed out.
+
+- **Show:** send JSON `{"text": "..."}`
+- **Clear (cue end):** send an empty text, or `DELETE /realtime`
+
+```bash
+# Show text
+curl -X POST http://localhost:8080/realtime -H "Content-Type: application/json" -d '{"text":"Dobrý den, vítejte."}'
+
+# Clear at cue end
+curl -X POST http://localhost:8080/realtime -H "Content-Type: application/json" -d '{"text":""}'
+
+# With auth (HTTP_TOKEN=my-secret)
+curl -X POST http://localhost:8080/realtime -H "Authorization: Bearer my-secret" -H "Content-Type: application/json" -d '{"text":"Dobrý den, vítejte."}'
+```
+
+- The client should send the clear at the cue end. If it does not, the text is cleared automatically after 30 seconds (counted from the last part of a long text).
+- Text is wrapped to 2 lines of 38 characters. Longer text is split into parts shown one after another at about 15 characters per second; the last part stays until cleared or timed out.
+- VTT titling has priority. While it is running, realtime text is ignored, also in the gaps between VTT cues, and the response contains `"displayed": false`. A realtime text already on screen is cleared when VTT titling starts.
+- Realtime text is accepted again after the last VTT cue ends, after titling stops, or when the OSC time has not changed for 2 seconds (playback paused or switched away from the file).
+- `/titling/stop` clears realtime text too.
+
+## HTTP authentication (optional)
+
+Set `HTTP_TOKEN` to require the `Authorization: Bearer <token>` header on **all** HTTP endpoints, including `/titling`. Without it the API is open. The token is sent unencrypted over plain HTTP, so use a trusted network or an HTTPS proxy.
 
 ## The casparcg server
 
