@@ -1,7 +1,8 @@
 import http from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { parseVTT } from './vtt-parser.js';
-import { cuesToSegments } from './titling-engine.js';
+import { cuesToSegments, cueToSegments } from './titling-engine.js';
 import { CasparClient } from './caspar-client.js';
 import { createOSCTimeSource } from './osc-time-source.js';
 import { createAirboxWatcher } from './pollABOX.js';
@@ -9,6 +10,14 @@ import { createAirboxWatcher } from './pollABOX.js';
 const GAP_BEFORE_CLEAR_S = 2;
 const TICK_MS = 100;
 const HTTP_PORT = (parseInt(process.env.HTTP_PORT, 10) || 8080);
+/** Optional shared secret; when set, every HTTP request must send "Authorization: Bearer <token>". */
+const HTTP_TOKEN = process.env.HTTP_TOKEN || '';
+/** Realtime cues have no known duration, so pages of a too long text advance at this reading speed. */
+const REALTIME_CHARS_PER_S = 15;
+/** Clear a realtime cue this long after its last page appeared, in case the client never clears it. */
+const REALTIME_MAX_CUE_MS = 30000;
+/** OSC time unchanged for this long means the file is not playing (paused, or playout left the file). */
+const OSC_STALE_MS = 2000;
 const SUBTITLE_ROOT = process.env.SUBTITLE_ROOT || '';
 const MEDIA_ROOT = process.env.MEDIA_ROOT || '';
 const SUBTITLE_ROOT_NORM = SUBTITLE_ROOT.replace(/[\\/]+$/, '');
@@ -18,6 +27,14 @@ const MEDIA_ROOT_NORM = MEDIA_ROOT.replace(/[\\/]+$/, '');
 let segments = [];
 let lastShownSegmentIndex = -1;
 let tickTimer = null;
+
+/** True while a realtime cue is displayed. VTT titling has priority, see vttHasPriority(). */
+let realtimeActive = false;
+let realtimeTimers = [];
+
+/** Last seen OSC time and when it last changed (Date.now()), to detect a stopped clock. */
+let lastOscTime = null;
+let lastOscChangeWall = 0;
 
 /** "osc" = time from CasparCG OSC; "autonomous" = local clock from startAt (seconds in VTT) */
 let timeMode = 'osc';
@@ -162,9 +179,38 @@ function stopTitling() {
     tickTimer = null;
   }
   lastShownSegmentIndex = -1;
-  caspar.clearTitle();
+  // Auto titling may stop at any time; it must not clear a realtime cue
+  if (!realtimeActive) caspar.clearTitle();
   currentVttPath = null;
   currentVttIsAuto = false;
+}
+
+/**
+ * Display text immediately, until the next realtime cue, clearRealtime(), VTT takeover or timeout.
+ * @param {string} text - non-blank text
+ * @returns {number} number of pages the text was split into
+ */
+function showRealtime(text) {
+  realtimeTimers.forEach(clearTimeout);
+  text = text.normalize('NFC'); // the encoder only knows precomposed Czech letters
+  const pages = cueToSegments({ start: 0, end: text.length / REALTIME_CHARS_PER_S, text });
+  realtimeActive = true;
+  lastShownSegmentIndex = -1; // any VTT title left on screen is replaced
+  caspar.sendTitle(pages[0].lines);
+  realtimeTimers = pages
+    .slice(1)
+    .map((page) => setTimeout(() => caspar.sendTitle(page.lines), page.start * 1000));
+  realtimeTimers.push(setTimeout(clearRealtime, pages.at(-1).start * 1000 + REALTIME_MAX_CUE_MS));
+  return pages.length;
+}
+
+/** Clear the realtime cue, if any. */
+function clearRealtime() {
+  realtimeTimers.forEach(clearTimeout);
+  realtimeTimers = [];
+  // Without a realtime cue, leave a title shown by running VTT titling alone
+  if (realtimeActive || !tickTimer) caspar.clearTitle();
+  realtimeActive = false;
 }
 
 function getCurrentTime() {
@@ -174,7 +220,27 @@ function getCurrentTime() {
   return oscTime.getTime();
 }
 
+/** Whether the OSC clock has stopped. Always false in autonomous mode. */
+function isClockStale() {
+  if (timeMode !== 'osc') return false;
+  const t = oscTime.getTime();
+  if (t !== lastOscTime) {
+    lastOscTime = t;
+    lastOscChangeWall = Date.now();
+  }
+  return Date.now() - lastOscChangeWall > OSC_STALE_MS;
+}
+
+/** VTT titling wins over realtime cues (also in gaps) while its clock runs and it has cues left. */
+function vttHasPriority() {
+  if (!tickTimer || isClockStale()) return false;
+  const t = getCurrentTime();
+  return t != null && segments.some((s) => s.end > t);
+}
+
 function tick() {
+  if (isClockStale()) return; // nothing new to show; also keeps a frozen cue from returning after a realtime one
+  if (realtimeActive && vttHasPriority()) clearRealtime();
   const t = getCurrentTime();
   if (t == null) return; // OSC mode and no time yet
 
@@ -223,6 +289,8 @@ async function loadVTT(vttPath, options = {}) {
   const cues = parseVTT(content);
   segments = cuesToSegments(cues);
   lastShownSegmentIndex = -1;
+  lastOscTime = null;
+  lastOscChangeWall = Date.now();
 
   timeMode = options.timeMode === 'autonomous' ? 'autonomous' : 'osc';
   if (timeMode === 'autonomous') {
@@ -236,9 +304,65 @@ async function loadVTT(vttPath, options = {}) {
   return { cues: cues.length, segments: segments.length, timeMode, startAt: timeMode === 'autonomous' ? autonomousStartAt : undefined };
 }
 
+function isAuthorized(req) {
+  if (!HTTP_TOKEN) return true;
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const hash = (value) => createHash('sha256').update(value).digest();
+  return timingSafeEqual(hash(token), hash(HTTP_TOKEN));
+}
+
+/**
+ * Read the cue text from a realtime request with JSON body { "text": "..." }.
+ * @returns {Promise<string>}
+ */
+async function readRealtimeText(req) {
+  req.setEncoding('utf8'); // keeps multi-byte characters split between chunks intact
+  let body = '';
+  for await (const chunk of req) body += chunk;
+  let data;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    throw new Error('Invalid JSON');
+  }
+  if (typeof data?.text !== 'string') throw new Error('Missing text');
+  return data.text;
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '', `http://${req.headers.host}`);
   res.setHeader('Content-Type', 'application/json');
+
+  if (!isAuthorized(req)) {
+    res.statusCode = 401;
+    res.setHeader('WWW-Authenticate', 'Bearer');
+    res.end(JSON.stringify({ error: 'Unauthorized' }));
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/realtime') {
+    try {
+      const text = await readRealtimeText(req);
+      if (text.trim() && vttHasPriority()) {
+        res.end(JSON.stringify({ ok: true, displayed: false, message: 'Ignored, VTT titling is running' }));
+      } else if (text.trim()) {
+        res.end(JSON.stringify({ ok: true, displayed: true, pages: showRealtime(text) }));
+      } else {
+        clearRealtime();
+        res.end(JSON.stringify({ ok: true, message: 'Realtime title cleared' }));
+      }
+    } catch (err) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  if (req.method === 'DELETE' && url.pathname === '/realtime') {
+    clearRealtime();
+    res.end(JSON.stringify({ ok: true, message: 'Realtime title cleared' }));
+    return;
+  }
 
   if (req.method === 'POST' && (url.pathname === '/titling' || url.pathname === '/titling/')) {
     let body = '';
@@ -279,6 +403,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if ((req.method === 'POST' || req.method === 'DELETE') && url.pathname === '/titling/stop') {
+    clearRealtime();
     stopTitling();
     res.statusCode = 200;
     res.end(JSON.stringify({ ok: true, message: 'Titling stopped, title cleared' }));
@@ -294,9 +419,12 @@ server.listen(HTTP_PORT, () => {
   console.log('VTT-to-OP47 API listening on http://localhost:' + HTTP_PORT);
   console.log('  POST /titling     body: { "vttPath": "...", "timeMode": "osc"|"autonomous", "startAt": 0 }');
   console.log('  POST /titling/stop  or  DELETE /titling/stop  to stop and clear');
+  console.log('  POST /realtime      body: { "text": "..." }  to display text now, empty text to clear');
+  console.log('  HTTP auth:', HTTP_TOKEN ? 'Bearer token required' : 'disabled (set HTTP_TOKEN to enable)');
 });
 
 process.on('SIGINT', () => {
+  clearRealtime();
   stopTitling();
   oscTime.close();
   if (airboxWatcher) airboxWatcher.stop();
